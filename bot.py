@@ -18,6 +18,7 @@ import ssl
 import time
 import uuid
 from collections import defaultdict, deque
+from html.parser import HTMLParser
 
 import httpx
 from dotenv import load_dotenv
@@ -41,6 +42,7 @@ BOT_NAME = os.getenv("BOT_NAME", "").strip()  # доп. имя для обращ
 HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "20"))
 # Лимит токенов на ответ основной модели; 0 = не ограничивать (параметр не отправляется)
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "0"))
+TELEGRAM_TEXT_LIMIT = 4096
 
 # Вторая чат-модель на отдельном API (GigaChat, Сбер); пустая CHAT_MODEL2 = отключено.
 # Вызывается ключевым словом из MODEL2_KEYWORDS в сообщении пользователя.
@@ -376,15 +378,131 @@ def md_to_tg_html(text: str) -> str:
     return out
 
 
-def safe_truncate_html(text: str, limit: int = 3900) -> str:
-    """Обрезка HTML лимиту Telegram без разрыва тега."""
+class _HTMLTokenParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.tokens: list[tuple[str, str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        self.tokens.append(("start", self.get_starttag_text(), tag))
+
+    def handle_startendtag(self, tag: str, attrs) -> None:
+        self.tokens.append(("start", self.get_starttag_text(), tag))
+        self.tokens.append(("end", f"</{tag}>", tag))
+
+    def handle_endtag(self, tag: str) -> None:
+        self.tokens.append(("end", f"</{tag}>", tag))
+
+    def handle_data(self, data: str) -> None:
+        self.tokens.append(("text", data, ""))
+
+    def handle_entityref(self, name: str) -> None:
+        self.tokens.append(("entity", f"&{name};", ""))
+
+    def handle_charref(self, name: str) -> None:
+        self.tokens.append(("entity", f"&#{name};", ""))
+
+
+def _split_offset(text: str, limit: int) -> int:
+    boundary = max(text.rfind("\n", 0, limit), text.rfind(" ", 0, limit), text.rfind("\t", 0, limit))
+    return boundary + 1 if boundary > 0 else limit
+
+
+def split_text(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> list[str]:
+    """Разбивает обычный текст, предпочитая границы строк и слов."""
+    if limit < 1:
+        raise ValueError("Лимит длины сообщения должен быть положительным")
+    parts = []
+    while len(text) > limit:
+        cut = _split_offset(text, limit)
+        parts.append(text[:cut])
+        text = text[cut:]
+    parts.append(text)
+    return parts
+
+
+def split_html(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> list[str]:
+    """Разбивает HTML, закрывая и заново открывая теги на границах частей."""
+    if limit < 1:
+        raise ValueError("Лимит длины сообщения должен быть положительным")
     if len(text) <= limit:
-        return text
-    cut = text[: limit - 2]
-    last_lt, last_gt = cut.rfind("<"), cut.rfind(">")
-    if last_lt > last_gt:  # обрезали посередине тега — отбрасываем его начало
-        cut = cut[:last_lt]
-    return cut.rstrip() + " …"
+        return [text]
+
+    parser = _HTMLTokenParser()
+    parser.feed(text)
+    parser.close()
+    parts = []
+    chunk = ""
+    stack: list[tuple[str, str]] = []
+
+    def opening_tags(tags: list[tuple[str, str]]) -> str:
+        return "".join(start for _, start in tags)
+
+    def closing_tags(tags: list[tuple[str, str]]) -> str:
+        return "".join(f"</{tag}>" for tag, _ in reversed(tags))
+
+    def flush() -> None:
+        nonlocal chunk
+        if chunk:
+            parts.append(chunk + closing_tags(stack))
+        chunk = opening_tags(stack)
+
+    def append_text(value: str, atomic: bool = False) -> None:
+        nonlocal chunk
+        while value:
+            available = limit - len(chunk) - len(closing_tags(stack))
+            if available <= 0 or (atomic and len(value) > available):
+                flush()
+                if limit - len(chunk) - len(closing_tags(stack)) < len(value):
+                    raise ValueError("HTML-теги или сущность не помещаются в лимит сообщения")
+                continue
+            if len(value) <= available:
+                chunk += value
+                return
+            cut = _split_offset(value, available)
+            chunk += value[:cut]
+            value = value[cut:]
+            flush()
+
+    for kind, value, tag in parser.tokens:
+        if kind in ("text", "entity"):
+            append_text(value, atomic=kind == "entity")
+        elif kind == "start":
+            new_stack = [*stack, (tag, value)]
+            if len(chunk) + len(value) + len(closing_tags(new_stack)) > limit:
+                flush()
+            if len(chunk) + len(value) + len(closing_tags(new_stack)) > limit:
+                raise ValueError("HTML-тег не помещается в лимит сообщения")
+            chunk += value
+            stack = new_stack
+        else:
+            if not stack or stack[-1][0] != tag:
+                raise ValueError("Некорректная вложенность HTML-тегов")
+            parent_stack = stack[:-1]
+            if len(chunk) + len(value) + len(closing_tags(parent_stack)) <= limit:
+                chunk += value
+                stack = parent_stack
+            else:
+                flush()
+                stack = parent_stack
+                chunk = opening_tags(stack)
+
+    if chunk:
+        parts.append(chunk + closing_tags(stack))
+    return parts or [""]
+
+
+def _paginate(text: str, splitter) -> list[str]:
+    parts = splitter(text, TELEGRAM_TEXT_LIMIT)
+    if len(parts) == 1:
+        return parts
+    total = len(parts)
+    while True:
+        header_length = len(f"Часть {total} / {total}\n\n")
+        parts = splitter(text, TELEGRAM_TEXT_LIMIT - header_length)
+        if len(parts) == total:
+            return [f"Часть {number} / {total}\n\n{part}" for number, part in enumerate(parts, 1)]
+        total = len(parts)
 
 
 def md_to_plain(text: str) -> str:
@@ -718,13 +836,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             verdict = await ask_sonar(sonar_system, prompt)
             if is_factcheck:
                 verdict = f"{build_factcheck_quote(message)}\n\n{verdict}"
-            formatted = md_to_tg_html(verdict)
-            try:
-                await ack.edit_text(safe_truncate_html(formatted), parse_mode=ParseMode.HTML)
-            except TelegramError:  # не разобрали markdown — шлём упрощённый текст
-                await ack.edit_text(md_to_plain(verdict)[:4000])
+            await send_formatted(message, verdict, ack=ack)
             _history[chat.id].append({"role": "user", "content": prompt})
-            _history[chat.id].append({"role": "assistant", "content": verdict[:4000]})
+            _history[chat.id].append({"role": "assistant", "content": verdict})
             return
 
         await message.chat.send_action(ChatAction.TYPING)
@@ -764,14 +878,25 @@ async def _reply_error(message, ack, text: str) -> None:
         await message.reply_text(text)
 
 
-async def send_formatted(message, text: str, **kwargs) -> None:
-    """Отправка ответа: Markdown модели -> HTML Telegram; при ошибке парсинга - plain text."""
+async def send_formatted(message, text: str, ack=None, **kwargs) -> None:
+    """Отправляет ответ частями; первую часть при необходимости пишет в заглушку."""
     try:
-        await message.reply_text(
-            safe_truncate_html(md_to_tg_html(text)), parse_mode=ParseMode.HTML, **kwargs
-        )
-    except TelegramError:
-        await message.reply_text(md_to_plain(text)[:4000], **kwargs)
+        parts = _paginate(md_to_tg_html(text), split_html)
+        parse_mode = ParseMode.HTML
+    except ValueError:
+        parts = _paginate(md_to_plain(text), split_text)
+        parse_mode = None
+
+    send_first = ack.edit_text if ack is not None else message.reply_text
+    first_kwargs = {} if ack is not None else kwargs
+    try:
+        await send_first(parts[0], parse_mode=parse_mode, **first_kwargs)
+    except TelegramError:  # не разобрали markdown — шлём упрощённый текст
+        parts = _paginate(md_to_plain(text), split_text)
+        parse_mode = None
+        await send_first(parts[0], **first_kwargs)
+    for part in parts[1:]:
+        await message.reply_text(part, parse_mode=parse_mode)
 
 
 async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
