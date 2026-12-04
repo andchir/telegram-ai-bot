@@ -30,6 +30,11 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 load_dotenv()
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CONNECT_TIMEOUT = float(os.getenv("TELEGRAM_CONNECT_TIMEOUT", "15"))
+TELEGRAM_READ_TIMEOUT = float(os.getenv("TELEGRAM_READ_TIMEOUT", "30"))
+TELEGRAM_WRITE_TIMEOUT = float(os.getenv("TELEGRAM_WRITE_TIMEOUT", "60"))
+TELEGRAM_POOL_TIMEOUT = float(os.getenv("TELEGRAM_POOL_TIMEOUT", "10"))
+TELEGRAM_MEDIA_WRITE_TIMEOUT = float(os.getenv("TELEGRAM_MEDIA_WRITE_TIMEOUT", "120"))
 PLUSVIBE_API_KEY = os.getenv("PLUSVIBE_API_KEY", "").strip()
 PLUSVIBE_BASE = os.getenv("PLUSVIBE_BASE", "https://plusvibeapi.ru").rstrip("/")
 CHAT_MODEL = os.getenv("CHAT_MODEL", "gpt-6-luna")
@@ -715,7 +720,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not message or not message.text or not chat or not user:
         return
 
-    me = await context.bot.get_me()
+    me = context.bot.bot
     # В личке отвечаем на любое сообщение; в группах — только по имени или цитате
     triggered = (
         chat.type == ChatType.PRIVATE
@@ -865,8 +870,8 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     except httpx.HTTPStatusError as e:
         log.error("HTTP %s от API: %s", e.response.status_code, e.response.text[:500])
         await _reply_error(message, ack, "Упс, у меня не получилось выполнить запрос. Попробуй ещё раз чуть позже.")
-    except Exception as e:  # заглушка не должна остаться без ответа
-        log.error("Ошибка: %s", e)
+    except Exception:  # заглушка не должна остаться без ответа
+        log.exception("Ошибка при обработке сообщения")
         await _reply_error(message, ack, "Что-то пошло не так 🤖")
 
 
@@ -901,7 +906,7 @@ async def send_formatted(message, text: str, ack=None, **kwargs) -> None:
 
 async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_message:
-        me = await context.bot.get_me()
+        me = context.bot.bot
         minutes = max(1, IMAGE_COOLDOWN // 60)
         model2_hint = (
             f"• Отвечу другой моделью ({CHAT_MODEL2}), если добавить в сообщение слово «{MODEL2_KEYWORDS[0]}».\n"
@@ -929,7 +934,19 @@ def main() -> None:
     if not PLUSVIBE_API_KEY:
         raise SystemExit("Не задан PLUSVIBE_API_KEY в .env")
 
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .connect_timeout(TELEGRAM_CONNECT_TIMEOUT)
+        .read_timeout(TELEGRAM_READ_TIMEOUT)
+        .write_timeout(TELEGRAM_WRITE_TIMEOUT)
+        .pool_timeout(TELEGRAM_POOL_TIMEOUT)
+        .media_write_timeout(TELEGRAM_MEDIA_WRITE_TIMEOUT)
+        .get_updates_connect_timeout(TELEGRAM_CONNECT_TIMEOUT)
+        .get_updates_read_timeout(TELEGRAM_READ_TIMEOUT)
+        .get_updates_pool_timeout(TELEGRAM_POOL_TIMEOUT)
+        .build()
+    )
     app.add_handler(CommandHandler("start", on_start))
     # UpdateType.MESSAGE — только новые сообщения: без правок и реакций (лайков)
     app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, on_message))
@@ -939,6 +956,7 @@ def main() -> None:
             raise SystemExit("В режиме webhook нужно задать WEBHOOK_URL (публичный HTTPS-адрес бота)")
         log.info("Бот запущен в режиме webhook: %s/%s", WEBHOOK_URL, WEBHOOK_PATH)
         app.run_webhook(
+            bootstrap_retries=3,
             listen=WEBHOOK_LISTEN,
             port=WEBHOOK_PORT,
             url_path=WEBHOOK_PATH,
@@ -947,7 +965,7 @@ def main() -> None:
         )
     else:
         log.info("Бот запущен в режиме polling")
-        app.run_polling()
+        app.run_polling(bootstrap_retries=3)
 
 
 if __name__ == "__main__":

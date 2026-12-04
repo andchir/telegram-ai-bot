@@ -26,6 +26,11 @@ cp .env.example .env   # затем заполнить ключи
 | Переменная | Описание |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Токен от @BotFather (обязательно) |
+| `TELEGRAM_CONNECT_TIMEOUT` | Тайм-аут подключения к Telegram API, сек, по умолчанию `15` |
+| `TELEGRAM_READ_TIMEOUT` | Тайм-аут чтения ответа Telegram API, сек, по умолчанию `30` |
+| `TELEGRAM_WRITE_TIMEOUT` | Тайм-аут отправки запроса Telegram API, сек, по умолчанию `60` |
+| `TELEGRAM_POOL_TIMEOUT` | Тайм-аут ожидания свободного соединения, сек, по умолчанию `10` |
+| `TELEGRAM_MEDIA_WRITE_TIMEOUT` | Тайм-аут загрузки медиа в Telegram, сек, по умолчанию `120` |
 | `PLUSVIBE_API_KEY` | Ключ PlusVibe API (обязательно) |
 | `SYSTEM_PROMPT` | Системный промпт (необязательно) |
 | `BOT_NAME` | Дополнительное имя для обращений (необязательно) |
