@@ -37,6 +37,7 @@ TELEGRAM_POOL_TIMEOUT = float(os.getenv("TELEGRAM_POOL_TIMEOUT", "10"))
 TELEGRAM_MEDIA_WRITE_TIMEOUT = float(os.getenv("TELEGRAM_MEDIA_WRITE_TIMEOUT", "120"))
 PLUSVIBE_API_KEY = os.getenv("PLUSVIBE_API_KEY", "").strip()
 PLUSVIBE_BASE = os.getenv("PLUSVIBE_BASE", "https://plusvibeapi.ru").rstrip("/")
+HTTP_CONNECT_TIMEOUT = float(os.getenv("HTTP_CONNECT_TIMEOUT", "180"))
 CHAT_MODEL = os.getenv("CHAT_MODEL", "gpt-6-luna")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2:network")
 SYSTEM_PROMPT = os.getenv(
@@ -662,7 +663,9 @@ async def _poll_job(client, job_id: str, on_tick) -> tuple[str, str] | None:
 async def generate_image(prompt: str, on_tick=None) -> tuple[str, str] | None:
     """Генерация картинки: POST /api/media/generate, затем опрос джобы."""
     headers = {"Authorization": f"Bearer {PLUSVIBE_API_KEY}"}
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(60.0, connect=HTTP_CONNECT_TIMEOUT)
+    ) as client:
         resp = await client.post(
             f"{PLUSVIBE_BASE}/api/media/generate",
             headers={**headers, "Content-Type": "application/json"},
@@ -691,7 +694,9 @@ async def generate_image(prompt: str, on_tick=None) -> tuple[str, str] | None:
 async def edit_image(prompt: str, image_bytes: bytes, on_tick=None) -> tuple[str, str] | None:
     """Правка исходного изображения: multipart в POST /v1/images/edits, затем опрос джобы."""
     headers = {"Authorization": f"Bearer {PLUSVIBE_API_KEY}"}
-    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(60.0, connect=HTTP_CONNECT_TIMEOUT)
+    ) as client:
         resp = await client.post(
             f"{PLUSVIBE_BASE}/v1/images/edits",
             headers=headers,
@@ -787,7 +792,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 return
             kind, value = image
             if kind == "url":
-                async with httpx.AsyncClient(timeout=120.0) as client:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(120.0, connect=HTTP_CONNECT_TIMEOUT)
+                ) as client:
                     img_bytes = (
                         await client.get(
                             value,
