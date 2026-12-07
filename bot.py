@@ -179,8 +179,29 @@ def setup_logging() -> None:
 setup_logging()
 log = logging.getLogger("telegram-ai-bot")
 
-# Короткая память диалога на чат: chat_id -> очередь сообщений {role, content}
+# Короткая память диалога на чат: chat_id -> очередь сообщений {role, content, model}
 _history: dict[int, deque] = defaultdict(lambda: deque(maxlen=HISTORY_LIMIT))
+
+
+def history_for_model(chat_id: int, model: str) -> list[dict]:
+    """История без чужих ответов и относящихся к ним запросов пользователя."""
+    history = []
+    for item in _history[chat_id]:
+        if item["role"] == "assistant" and item.get("model", CHAT_MODEL) != model:
+            if history and history[-1]["role"] == "user":
+                history.pop()
+            continue
+        history.append({"role": item["role"], "content": item["content"]})
+    return history
+
+
+def remember_exchange(chat_id: int, prompt: str, answer: str, model: str) -> None:
+    _history[chat_id].append({"role": "user", "content": prompt})
+    _history[chat_id].append({"role": "assistant", "content": answer, "model": model})
+
+
+def with_model_header(model: str, text: str) -> str:
+    return f"**Модель: {model}**\n\n{text}"
 
 # Просьбы нарисовать (рус/англ) — регулярка для распознавания запроса на картинку
 IMAGE_TRIGGER_RE = re.compile(
@@ -814,8 +835,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                     reply_parameters=ReplyParameters(message_id=message.message_id),
                 )
             _last_image_at[scope] = time.monotonic()  # фиксируем только успешную генерацию
-            _history[chat.id].append({"role": "user", "content": prompt})
-            _history[chat.id].append({"role": "assistant", "content": note})
+            remember_exchange(chat.id, prompt, note, IMAGE_MODEL)
             return
 
         # Цитата без читаемого текста: контекста для ответа нет,
@@ -848,20 +868,15 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             verdict = await ask_sonar(sonar_system, prompt)
             if is_factcheck:
                 verdict = f"{build_factcheck_quote(message)}\n\n{verdict}"
-            await send_formatted(message, verdict, ack=ack)
-            _history[chat.id].append({"role": "user", "content": prompt})
-            _history[chat.id].append({"role": "assistant", "content": verdict})
+            await send_formatted(message, with_model_header(FACTCHECK_MODEL, verdict), ack=ack)
+            remember_exchange(chat.id, prompt, verdict, FACTCHECK_MODEL)
             return
 
         await message.chat.send_action(ChatAction.TYPING)
-        history = list(_history[chat.id])
+        selected_model = CHAT_MODEL2 if use_model2 else CHAT_MODEL
+        history = history_for_model(chat.id, selected_model)
         messages = [{"role": "system", "content": SYSTEM_PROMPT}, *history, {"role": "user", "content": prompt}]
         if use_model2:
-            # перед ответом неосновной модели предупреждаем об этом отдельным сообщением
-            await message.reply_text(
-                f"🔀 Отвечает {CHAT_MODEL2} — не основная модель.",
-                reply_parameters=ReplyParameters(message_id=message.message_id),
-            )
             answer = await ask_gigachat(messages)
         else:
             answer = await ask_llm(messages)
@@ -869,11 +884,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             answer = "…"
         await send_formatted(
             message,
-            answer,
+            with_model_header(selected_model, answer),
             reply_parameters=ReplyParameters(message_id=message.message_id),
         )
-        _history[chat.id].append({"role": "user", "content": prompt})
-        _history[chat.id].append({"role": "assistant", "content": answer})
+        remember_exchange(chat.id, prompt, answer, selected_model)
     except httpx.HTTPStatusError as e:
         log.error("HTTP %s от API: %s", e.response.status_code, e.response.text[:500])
         await _reply_error(message, ack, "Упс, у меня не получилось выполнить запрос. Попробуй ещё раз чуть позже.")
