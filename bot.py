@@ -44,6 +44,17 @@ SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
     "Ты — дружелюбный ИИ-ассистент в Telegram-чате. Отвечай по делу, живо и с юмором.",
 ).strip()
+ADEQUACY_SYSTEM_PROMPT = os.getenv(
+    "ADEQUACY_SYSTEM_PROMPT",
+    "Ты — остроумный, но доброжелательный эксперт по адекватности высказываний. "
+    "Оцени только присланное высказывание по логичности, здравомыслию и уместности. "
+    "Это субъективная шуточная оценка, а не научный или психологический диагноз. "
+    "Отвечай строго в двух коротких строках:\n"
+    "Адекватность: <целое число от 0 до 100>% <эмодзи>\n"
+    "<один смешной комментарий до 15 слов, соответствующий оценке>\n"
+    "Выбирай эмодзи по проценту: 0–20 — 🤡, 21–40 — 🤯, 41–60 — 🤔, "
+    "61–80 — 🙂, 81–100 — 😎. Не добавляй других разделов и пояснений.",
+).strip()
 BOT_NAME = os.getenv("BOT_NAME", "").strip()  # доп. имя для обращений (необязательно)
 HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "20"))
 # Лимит токенов на ответ основной модели; 0 = не ограничивать (параметр не отправляется)
@@ -228,6 +239,16 @@ SEARCH_TRIGGER_RE = re.compile(
     r"search(\s+for)?|find\s+(info|information)|google)\b"
 )
 
+# Просьбы оценить адекватность высказывания
+ADEQUACY_TRIGGER_RE = re.compile(
+    r"(?i)\b("
+    r"оцени(те)?\s+(адекватность|на\s+адекватность|высказывание\s+на\s+адекватность)|"
+    r"(?:проверь|проанализируй)(?:те)?\s+(?:на\s+адекватность|адекватность)|"
+    r"дай\s+оценку\s+адекватности|оценка\s+адекватности|"
+    r"насколько\s+адекватн(?:о|а|ы|ен|на|но)|адекватно\s+ли"
+    r")\b"
+)
+
 # Ключевые слова правки изображения (работают с процитированной картинкой)
 IMAGE_EDIT_RE = re.compile(
     r"(?i)"
@@ -330,6 +351,28 @@ def strip_bot_mention(text: str, username: str, first_name: str) -> str:
         if name:
             text = re.sub(rf"(?i)\b{re.escape(name)}\b[,.!?]?", "", text)
     return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def build_adequacy_prompt(text: str, message, username: str, first_name: str) -> str | None:
+    """Берём высказывание из цитаты либо из текста после фразы-триггера."""
+    reply = message.reply_to_message
+    quoted = (reply.text or reply.caption) if reply is not None else None
+    if quoted:
+        author = describe_message_author(reply) or "неизвестный отправитель"
+        return f"Оцени адекватность высказывания от {author}:\n«{quoted}»"
+
+    statement = strip_bot_mention(text, username, first_name)
+    statement = ADEQUACY_TRIGGER_RE.sub("", statement)
+    statement = re.sub(
+        r"(?i)^\s*(?:(?:этого|этой|данного|данной|следующего)\s+)?"
+        r"(?:высказывания|сообщения|фразы|текста|утверждения)\b",
+        "",
+        statement,
+    )
+    statement = statement.strip(" \t\n\r,.!?;:—-")
+    if not statement:
+        return None
+    return f"Оцени адекватность следующего высказывания:\n«{statement}»"
 
 
 def extract_image(data) -> tuple[str, str] | None:
@@ -852,6 +895,30 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
             return
 
+        if ADEQUACY_TRIGGER_RE.search(text):
+            adequacy_prompt = build_adequacy_prompt(text, message, me.username, me.first_name)
+            if adequacy_prompt is None:
+                await message.reply_text(
+                    "Пришли высказывание после фразы «оцени адекватность» "
+                    "или процитируй сообщение, которое нужно оценить.",
+                    reply_parameters=ReplyParameters(message_id=message.message_id),
+                )
+                return
+            await message.chat.send_action(ChatAction.TYPING)
+            selected_model = CHAT_MODEL2 if use_model2 else CHAT_MODEL
+            messages = [
+                {"role": "system", "content": ADEQUACY_SYSTEM_PROMPT},
+                {"role": "user", "content": adequacy_prompt},
+            ]
+            answer = await (ask_gigachat(messages) if use_model2 else ask_llm(messages))
+            await send_formatted(
+                message,
+                with_model_header(selected_model, answer or "…"),
+                reply_parameters=ReplyParameters(message_id=message.message_id),
+            )
+            remember_exchange(chat.id, adequacy_prompt, answer, selected_model)
+            return
+
         # Фактчек и поиск идут через одну модель (Sonar), различаются системным промптом
         sonar_system = None
         is_factcheck = bool(FACTCHECK_TRIGGER_RE.search(text))
@@ -943,7 +1010,8 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "• Помнить контекст нашего разговора в этом чате;\n"
             f"• Рисовать картинки по запросу «нарисуй …» — но не чаще раза в {minutes} мин;\n"
             "• Проверять утверждения на достоверность: спроси «правда ли, что …» — найду источники;\n"
-            "• Искать информацию по запросу: «найди информацию про …» — расскажу и дам источники.\n"
+            "• Искать информацию по запросу: «найди информацию про …» — расскажу и дам источники;\n"
+            "• Оценивать адекватность высказываний: процитируй сообщение и напиши «оцени адекватность».\n"
             f"{model2_hint}"
             f"\nПопробуй: «@{me.username}, привет!» или «@{me.username}, нарисуй котика»"
         )
