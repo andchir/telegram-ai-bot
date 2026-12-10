@@ -353,13 +353,13 @@ def strip_bot_mention(text: str, username: str, first_name: str) -> str:
     return re.sub(r"\s{2,}", " ", text).strip()
 
 
-def build_adequacy_prompt(text: str, message, username: str, first_name: str) -> str | None:
-    """Берём высказывание из цитаты либо из текста после фразы-триггера."""
+def _adequacy_target(text: str, message, username: str, first_name: str) -> tuple[str, str] | None:
+    """Текст и автор высказывания из цитаты либо из текста после фразы-триггера."""
     reply = message.reply_to_message
     quoted = (reply.text or reply.caption) if reply is not None else None
     if quoted:
         author = describe_message_author(reply) or "неизвестный отправитель"
-        return f"Оцени адекватность высказывания от {author}:\n«{quoted}»"
+        return quoted, author
 
     statement = strip_bot_mention(text, username, first_name)
     statement = ADEQUACY_TRIGGER_RE.sub("", statement)
@@ -372,7 +372,26 @@ def build_adequacy_prompt(text: str, message, username: str, first_name: str) ->
     statement = statement.strip(" \t\n\r,.!?;:—-")
     if not statement:
         return None
-    return f"Оцени адекватность следующего высказывания:\n«{statement}»"
+    author = describe_message_author(message) or "неизвестный отправитель"
+    return statement, author
+
+
+def build_adequacy_prompt(text: str, message, username: str, first_name: str) -> str | None:
+    target = _adequacy_target(text, message, username, first_name)
+    if target is None:
+        return None
+    statement, author = target
+    return f"Оцени адекватность высказывания от {author}:\n«{statement}»"
+
+
+def build_adequacy_quote(text: str, message, username: str, first_name: str) -> str | None:
+    """Полный оцениваемый текст с именем автора для начала ответа."""
+    target = _adequacy_target(text, message, username, first_name)
+    if target is None:
+        return None
+    statement, author = target
+    quote = "\n".join(f"> {line}" for line in statement.split("\n"))
+    return f"**Оцениваемое высказывание — {author}:**\n{quote}"
 
 
 def extract_image(data) -> tuple[str, str] | None:
@@ -911,12 +930,15 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 {"role": "user", "content": adequacy_prompt},
             ]
             answer = await (ask_gigachat(messages) if use_model2 else ask_llm(messages))
+            answer = answer or "…"
+            adequacy_quote = build_adequacy_quote(text, message, me.username, me.first_name)
+            verdict = f"{adequacy_quote}\n\n{answer}"
             await send_formatted(
                 message,
-                with_model_header(selected_model, answer or "…"),
+                with_model_header(selected_model, verdict),
                 reply_parameters=ReplyParameters(message_id=message.message_id),
             )
-            remember_exchange(chat.id, adequacy_prompt, answer, selected_model)
+            remember_exchange(chat.id, adequacy_prompt, verdict, selected_model)
             return
 
         # Фактчек и поиск идут через одну модель (Sonar), различаются системным промптом
