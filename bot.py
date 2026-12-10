@@ -60,6 +60,8 @@ HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "20"))
 # Лимит токенов на ответ основной модели; 0 = не ограничивать (параметр не отправляется)
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "0"))
 TELEGRAM_TEXT_LIMIT = 4096
+# Максимальная длина отображаемой цитаты источника; полный текст всё равно идёт в модель
+QUOTED_TEXT_LIMIT = max(1, int(os.getenv("QUOTED_TEXT_LIMIT", "500")))
 
 # Вторая чат-модель на отдельном API (GigaChat, Сбер); пустая CHAT_MODEL2 = отключено.
 # Вызывается ключевым словом из MODEL2_KEYWORDS в сообщении пользователя.
@@ -328,8 +330,15 @@ def build_prompt(text: str, message) -> str:
     return f"[Контекст: цитируется сообщение от {author}: «{content}»]\n\n{text}"
 
 
+def format_source_quote(content: str) -> str:
+    """Цитата для ответа, сокращённая многоточием до настроенного лимита."""
+    if len(content) > QUOTED_TEXT_LIMIT:
+        content = content[:QUOTED_TEXT_LIMIT].rstrip() + "…"
+    return "\n".join(f"> {line}" for line in content.split("\n"))
+
+
 def build_factcheck_quote(message) -> str:
-    """Полный проверяемый текст с именем автора для начала ответа фактчекера."""
+    """Проверяемый текст с именем автора для начала ответа фактчекера."""
     source = message
     reply = message.reply_to_message
     if (
@@ -340,7 +349,7 @@ def build_factcheck_quote(message) -> str:
         source = reply
     content = source.text or source.caption
     author = describe_message_author(source) or "неизвестный отправитель"
-    quote = "\n".join(f"> {line}" for line in content.split("\n"))
+    quote = format_source_quote(content)
     return f"**Проверяемая информация — {author}:**\n{quote}"
 
 
@@ -385,12 +394,12 @@ def build_adequacy_prompt(text: str, message, username: str, first_name: str) ->
 
 
 def build_adequacy_quote(text: str, message, username: str, first_name: str) -> str | None:
-    """Полный оцениваемый текст с именем автора для начала ответа."""
+    """Оцениваемый текст с именем автора для начала ответа."""
     target = _adequacy_target(text, message, username, first_name)
     if target is None:
         return None
     statement, author = target
-    quote = "\n".join(f"> {line}" for line in statement.split("\n"))
+    quote = format_source_quote(statement)
     return f"**Оцениваемое высказывание — {author}:**\n{quote}"
 
 
