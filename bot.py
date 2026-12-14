@@ -317,11 +317,9 @@ def describe_message_author(message) -> str | None:
 
 
 def build_prompt(text: str, message) -> str:
-    """Подставляем процитированное сообщение как контекст, если оно не от бота."""
+    """Подставляем процитированное сообщение как контекст независимо от его автора."""
     reply = message.reply_to_message
     if reply is None:
-        return text
-    if reply.from_user is not None and reply.from_user.is_bot:
         return text
     content = reply.text or reply.caption
     if not content:
