@@ -335,6 +335,17 @@ def format_source_quote(content: str) -> str:
     return "\n".join(f"> {line}" for line in content.split("\n"))
 
 
+def build_image_caption(text: str, message, user_name: str, edited: bool = False) -> str:
+    action = "✏️ Отредактировано по запросу" if edited else "🎨 Запрос"
+    caption = f"{action} от {user_name}: {text}"
+    reply = message.reply_to_message
+    content = (reply.text or reply.caption) if reply is not None else None
+    if content:
+        author = describe_message_author(reply) or "неизвестный отправитель"
+        caption += f"\n\nИсходное сообщение — {author}:\n{format_source_quote(content)}"
+    return caption
+
+
 def build_factcheck_quote(message) -> str:
     """Проверяемый текст с именем автора для начала ответа фактчекера."""
     source = message
@@ -949,14 +960,14 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 await message.chat.send_action(ChatAction.UPLOAD_PHOTO)
 
             if edit_photo is not None:
-                caption = f"✏️ Отредактировано по запросу от {user.full_name}: {text}"
+                caption = build_image_caption(text, message, user.full_name, edited=True)
                 note = f"[отредактировал картинку по запросу: {text}]"
                 tg_file = await context.bot.get_file(edit_photo.file_id)
                 async with httpx.AsyncClient(timeout=60.0) as dl:
                     photo_bytes = (await dl.get(tg_file.file_path)).content
                 image = await edit_image(strip_bot_mention(prompt, me.username, me.first_name), photo_bytes, on_tick=_tick)
             else:
-                caption = f"🎨 Запрос от {user.full_name}: {text}"
+                caption = build_image_caption(text, message, user.full_name)
                 note = f"[нарисовал картинку по запросу: {text}]"
                 image = await generate_image(strip_bot_mention(prompt, me.username, me.first_name), on_tick=_tick)
             if image is None:
