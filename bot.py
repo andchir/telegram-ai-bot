@@ -60,6 +60,7 @@ HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "20"))
 # Лимит токенов на ответ основной модели; 0 = не ограничивать (параметр не отправляется)
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "0"))
 TELEGRAM_TEXT_LIMIT = 4096
+TELEGRAM_CAPTION_LIMIT = 1024
 # Максимальная длина отображаемой цитаты источника; полный текст всё равно идёт в модель
 QUOTED_TEXT_LIMIT = max(1, int(os.getenv("QUOTED_TEXT_LIMIT", "500")))
 
@@ -328,22 +329,27 @@ def build_prompt(text: str, message) -> str:
     return f"[Контекст: цитируется сообщение от {author}: «{content}»]\n\n{text}"
 
 
-def format_source_quote(content: str) -> str:
-    """Цитата для ответа, сокращённая многоточием до настроенного лимита."""
+def truncate_source_text(content: str) -> str:
     if len(content) > QUOTED_TEXT_LIMIT:
         content = content[:QUOTED_TEXT_LIMIT].rstrip() + "…"
-    return "\n".join(f"> {line}" for line in content.split("\n"))
+    return content
+
+
+def format_source_quote(content: str) -> str:
+    """Цитата для ответа, сокращённая многоточием до настроенного лимита."""
+    return "\n".join(f"> {line}" for line in truncate_source_text(content).split("\n"))
 
 
 def build_image_caption(text: str, message, user_name: str, edited: bool = False) -> str:
     action = "✏️ Отредактировано по запросу" if edited else "🎨 Запрос"
-    caption = f"{action} от {user_name}: {text}"
+    caption = f"<b>{action} от {html.escape(user_name)}:</b>\n{html.escape(text)}"
     reply = message.reply_to_message
     content = (reply.text or reply.caption) if reply is not None else None
     if content:
         author = describe_message_author(reply) or "неизвестный отправитель"
-        caption += f"\n\nИсходное сообщение — {author}:\n{format_source_quote(content)}"
-    return caption
+        quote = html.escape(truncate_source_text(content))
+        caption += f"\n\n<b>Исходное сообщение — {html.escape(author)}:</b>\n<blockquote>{quote}</blockquote>"
+    return split_html(caption, TELEGRAM_CAPTION_LIMIT)[0]
 
 
 def build_factcheck_quote(message) -> str:
@@ -988,12 +994,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 img_bytes = base64.b64decode(value)
             try:
                 # заглушка превращается в картинку — цитата запроса сохраняется
-                await ack.edit_media(media=InputMediaPhoto(io.BytesIO(img_bytes), caption=caption[:1024]))
+                media = InputMediaPhoto(
+                    io.BytesIO(img_bytes), caption=caption, parse_mode=ParseMode.HTML
+                )
+                await ack.edit_media(media=media)
             except TelegramError:
                 await ack.delete()
                 await message.reply_photo(
                     photo=io.BytesIO(img_bytes),
-                    caption=caption[:1024],
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
                     reply_parameters=ReplyParameters(message_id=message.message_id),
                 )
             _last_image_at[scope] = time.monotonic()  # фиксируем только успешную генерацию
