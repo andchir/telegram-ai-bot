@@ -458,12 +458,22 @@ def _md_table_cell_to_plain(cell: str) -> str:
     return re.sub(r"`([^`]+)`", r"\1", cell).strip()
 
 
+def _render_md_table_cards(rows: list[list[str]]) -> str:
+    headers = rows[0]
+    return "\n\n".join(
+        "\n".join(f"<b>{header}:</b> {cell}" for header, cell in zip(headers, row))
+        for row in rows[1:]
+    )
+
+
 def _render_md_table(rows: list[list[str]]) -> str:
     rows = [[_md_table_cell_to_plain(cell) for cell in row] for row in rows]
     widths = [
         max(1, *(len(html.unescape(row[column])) for row in rows))
         for column in range(len(rows[0]))
     ]
+    if sum(widths) + 3 * len(widths) + 1 > 48:
+        return _render_md_table_cards(rows)
     lines = [
         "| "
         + " | ".join(
