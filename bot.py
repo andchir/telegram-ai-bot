@@ -437,6 +437,77 @@ def format_remaining(seconds: float) -> str:
     return f"{secs} сек"
 
 
+def _split_md_table_row(line: str) -> list[str] | None:
+    if "|" not in line:
+        return None
+    cells = re.split(r"(?<!\\)\|", line.strip())
+    if cells and not cells[0].strip():
+        cells.pop(0)
+    if cells and not cells[-1].strip():
+        cells.pop()
+    if not cells:
+        return None
+    return [cell.strip().replace(r"\|", "|") for cell in cells]
+
+
+def _md_table_cell_to_plain(cell: str) -> str:
+    cell = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1 (\2)", cell)
+    cell = re.sub(r"\*\*(.+?)\*\*", r"\1", cell)
+    cell = re.sub(r"__(.+?)__", r"\1", cell)
+    cell = re.sub(r"(?<!\w)\*([^*]+)\*(?!\w)", r"\1", cell)
+    return re.sub(r"`([^`]+)`", r"\1", cell).strip()
+
+
+def _render_md_table(rows: list[list[str]]) -> str:
+    rows = [[_md_table_cell_to_plain(cell) for cell in row] for row in rows]
+    widths = [
+        max(1, *(len(html.unescape(row[column])) for row in rows))
+        for column in range(len(rows[0]))
+    ]
+    lines = [
+        "| "
+        + " | ".join(
+            cell + " " * (width - len(html.unescape(cell)))
+            for cell, width in zip(row, widths)
+        )
+        + " |"
+        for row in rows
+    ]
+    separator = "|-" + "-|-".join("-" * width for width in widths) + "-|"
+    return "<pre>" + "\n".join([lines[0], separator, *lines[1:]]) + "</pre>"
+
+
+def _stash_md_tables(text: str) -> tuple[str, list[str]]:
+    tables: list[str] = []
+    lines = text.split("\n")
+    result = []
+    index = 0
+    while index < len(lines):
+        header = _split_md_table_row(lines[index])
+        separator = _split_md_table_row(lines[index + 1]) if index + 1 < len(lines) else None
+        if (
+            header is None
+            or separator is None
+            or len(header) != len(separator)
+            or not all(re.fullmatch(r":?-{3,}:?", cell) for cell in separator)
+        ):
+            result.append(lines[index])
+            index += 1
+            continue
+
+        rows = [header]
+        index += 2
+        while index < len(lines):
+            row = _split_md_table_row(lines[index])
+            if row is None or len(row) != len(header):
+                break
+            rows.append(row)
+            index += 1
+        tables.append(_render_md_table(rows))
+        result.append(f"\x01{len(tables) - 1}\x01")
+    return "\n".join(result), tables
+
+
 def md_to_tg_html(text: str) -> str:
     """Минимальная конвертация Markdown из ответа модели в HTML Telegram."""
     # модель часто склеивает ссылки: "слово[a](u1)[b](u2)" -> "слово [a](u1) [b](u2)"
@@ -452,6 +523,7 @@ def md_to_tg_html(text: str) -> str:
         return f"\x00{len(blocks) - 1}\x00"
 
     out = re.sub(r"```\w*\n(.*?)\n?```", _stash, out, flags=re.S)
+    out, tables = _stash_md_tables(out)
     # URL допускаем сбалансированные скобки: ru.wikipedia.org/wiki/Что-то_(фильм)
     out = re.sub(
         r"\[([^\]]+)\]\((https?://[^\s()]+(?:\([^)\s]*\)[^\s()]*)*)\)",
@@ -471,7 +543,7 @@ def md_to_tg_html(text: str) -> str:
 
     out = re.sub(r"(?m)(?:^&gt; ?.*(?:\n|$))+", _blockquote, out)
     out = re.sub(r"\x00(\d+)\x00", lambda m: "<pre>" + blocks[int(m.group(1))] + "</pre>", out)
-    return out
+    return re.sub(r"\x01(\d+)\x01", lambda m: tables[int(m.group(1))], out)
 
 
 class _HTMLTokenParser(HTMLParser):
